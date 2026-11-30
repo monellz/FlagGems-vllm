@@ -93,14 +93,20 @@ def _pipeline_option_names() -> frozenset:
         from triton.compiler.compiler import make_backend
         from triton.runtime.driver import driver
 
-        options = make_backend(driver.active.get_current_target()).parse_options({})
+        target = driver.active.get_current_target()
+        options = make_backend(target).parse_options({})
     except Exception:
         return frozenset()
-    return frozenset(
+    names = frozenset(
         name
         for name in type(options).__dataclass_fields__
         if name.startswith("pipeline_")
     )
+    # On MACA these options are available only with explicit pipeline="flagtree".
+    # Generic shape hints do not select a pipeline.
+    if target.backend == "maca":
+        return names - {"pipeline_index_prefetch", "pipeline_merge_loads"}
+    return names
 
 
 def pipeline_options(**options) -> dict:

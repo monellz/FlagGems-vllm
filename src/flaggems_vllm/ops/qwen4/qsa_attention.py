@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import torch
 import triton
 import triton.language as tl
@@ -57,6 +59,39 @@ def qsa_sparse_pipeline_launch(num_stages: int) -> dict:
         if options:
             return dict(num_stages=2, **options)
     return dict(num_stages=num_stages)
+
+
+@lru_cache(maxsize=None)
+def _supports_c550_qsa_pipeline(device):
+    from triton.compiler.compiler import make_backend
+    from triton.runtime import driver
+
+    target = driver.active.get_current_target()
+    return (
+        target.backend == "maca"
+        and "C550" in torch.cuda.get_device_name(device)
+        and hasattr(make_backend(target).parse_options({}), "pipeline_merge_loads")
+    )
+
+
+def _qsa_single_pipeline_launch(q, k_cache, v_cache, indices, table, gate, num_stages):
+    topk = indices.shape[1]
+    pages = triton.cdiv(topk, 16)
+    if (
+        runtime_device.vendor_name == "metax"
+        and q.shape == (1, 3, 256)
+        and gate is not None
+        and k_cache.shape == (pages, 16, 1, 256)
+        and k_cache.is_contiguous()
+        and v_cache.is_contiguous()
+        and table.shape == (1, pages)
+        and (topk == 2051 or (q.dtype == torch.bfloat16 and topk == 513))
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and _supports_c550_qsa_pipeline(q.device)
+    ):
+        # This rule is only used by the single-kernel path.
+        return dict(num_stages=2, pipeline="flagtree", pipeline_merge_loads="any")
+    return qsa_sparse_pipeline_launch(num_stages)
 
 
 def qsa_sparse_split_count(
@@ -769,7 +804,9 @@ def _qsa_sparse_paged_attention(
         BLOCK_D=block_d,
         APPLY_GATE=gate is not None,
         num_warps=num_warps,
-        **qsa_sparse_pipeline_launch(num_stages),
+        **_qsa_single_pipeline_launch(
+            q, k_cache, v_cache, logical_indices, block_table, gate, num_stages
+        ),
     )
     return out
 
